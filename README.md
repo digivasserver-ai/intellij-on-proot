@@ -1,8 +1,9 @@
 # IntelliJ IDEA on an Android phone (Termux proot, aarch64, no root)
 
 Run **IntelliJ IDEA** on an aarch64 Android phone inside a
-[proot-distro](https://github.com/termux/proot-distro) Linux container — no root,
-no desktop environment, no VNC server.
+[proot-distro](https://github.com/termux/proot-distro) Linux container — no root and no
+desktop environment. The screen is served over VNC on loopback, so you can open it from
+a viewer app on the phone itself or through an SSH tunnel from a computer.
 
 **Verified 2026-12-05** on:
 
@@ -11,7 +12,7 @@ no desktop environment, no VNC server.
 | Device | Samsung SM-S721B (Exynos 2400), Android 17 / SDK 37, 7.2 GB RAM |
 | Container | Termux + `proot-distro` openSUSE Tumbleweed aarch64, glibc 2.44 |
 | IDE | IntelliJ IDEA 2025.3 `IU-253.28294.334` (free tier), `linuxARM64` build |
-| Display | `Xvfb :99 -screen 0 1280x900x24` |
+| Display | TigerVNC `Xvnc :99` at 1280x900, VNC on `127.0.0.1:5900` (Xvfb fallback) |
 
 ## The short version
 
@@ -33,8 +34,31 @@ automatically.
 
 ```bash
 ./scripts/install.sh     # download + SHA-256 verify + extract to ~/idea
-./bin/idea               # start Xvfb :99 if needed, then launch the IDE
+./bin/idea               # start the display if needed, then launch the IDE
 ```
+
+`bin/idea` prints where the screen is served, for example:
+
+```
+idea: created VNC password file ~/.secrets/idea-vnc.pass
+idea: VNC password: XxXxXxXx
+idea: VNC on 127.0.0.1:5900
+```
+
+Point any VNC viewer at `127.0.0.1:5900` with that password:
+
+- **on the phone** — install any VNC viewer app (bVNC, AVnc, …). The proot shares the
+  phone's loopback, so `127.0.0.1:5900` reaches the container directly. Verified from
+  the Android shell: `nc 127.0.0.1 5900` → `RFB 003.008`.
+- **from a computer** — forward the port over SSH, then connect the viewer to
+  `localhost:5900`:
+
+  ```bash
+  ssh -N -L 5900:127.0.0.1:5900 -p 2222 root@<phone>
+  ```
+
+`bin/idea --status` shows what is running. `bin/idea --stop` stops the IDE and the
+display.
 
 Screenshot the display with:
 
@@ -53,15 +77,18 @@ IDE window is a child, so the result is a black image.
 | OS | any glibc Linux inside a Termux proot (tested: openSUSE Tumbleweed) |
 | RAM | ~1.5 GB free for the welcome screen; more for real projects |
 | Disk | 4.1 GB installed + 1.4 GB for the tarball |
-| Packages | a Java 21 **runtime**, `Xvfb`; `xdotool` / `imagemagick` optional (UI scripting) |
+| Packages | a Java 21 **runtime**, `tigervnc` (`Xvnc`) or `Xvfb`; `xdotool` / `imagemagick` optional (UI scripting) |
 
 ```bash
 # openSUSE Tumbleweed — java-21-openjdk is JRE-only, which is all the IDE needs
-zypper install java-21-openjdk Xvfb xdotool ImageMagick
+zypper install java-21-openjdk tigervnc xdotool ImageMagick
 
 # Debian / Ubuntu proots
-apt install openjdk-21-jre-headless xvfb xdotool imagemagick
+apt install openjdk-21-jre-headless tigervnc-standalone-server xdotool imagemagick
 ```
+
+`tigervnc` provides `Xvnc` (display + VNC in one process) and `vncpasswd`. Without it,
+`bin/idea` falls back to a headless `Xvfb` screen you can only capture, not watch.
 
 A JDK is only needed to compile the GTK probe (`java-21-openjdk-devel` on openSUSE);
 `scripts/gtk-laf-check/run.sh` picks up any `javac` it can find and runs the probe on
@@ -120,8 +147,12 @@ OpenJDK 17.0.21.1 reports `GTK_LAF_OK` on the same display as well.
   OpenJDK 17.0.21.1 → `GTK_LAF_OK`.
 - IDE launched via `bin/idea` and its Welcome window rendered; screenshot OCR reads
   `Welcome to IntelliJ IDEA` / `Create a new project to start from scratch.`
-- First window: ~12 s after launch with Xvfb already running.
-- RSS: 65–475 MB depending on startup phase (heap capped at 1 GB).
+- Cold start with nothing running (no X server, no `DISPLAY`, no `IDEA_JDK`): display
+  started, JDK 21 selected, Welcome window at 27–33 s.
+- VNC: `RFB 003.008` from a loopback client and from the Android shell
+  (`adb shell nc 127.0.0.1 5900`), so a viewer on the phone reaches it directly.
+- RSS: 65 MB at first paint, ~830 MB once the welcome screen is fully loaded
+  (heap capped at 1 GB).
 - No fatal errors in `idea.log`; two advisory banners remain (script launcher,
   non-bundled runtime) — both expected on this setup.
 
@@ -132,8 +163,8 @@ OpenJDK 17.0.21.1 reports `GTK_LAF_OK` on the same display as well.
 (container restart, killed proot) `/tmp/.X11-unix/X99` is left behind, and a client that
 trusts the file fails deep inside the JVM. A socket file is not a server, exactly as a
 pidfile is not a process. `bin/idea` probes the display (`xdotool` → `xset` → `xdpyinfo`
-→ `python3` socket connect) and restarts Xvfb if it does not answer; if you exported
-`DISPLAY` yourself, unset it or start Xvfb manually.
+→ `python3` socket connect) and restarts the display if it does not answer; if you
+exported `DISPLAY` yourself, unset it or start the X server manually.
 
 **`Unable to load native GTK libraries`** — you are on the bundled JBR. `bin/idea` avoids
 it by selecting a system OpenJDK 21; if you launch `bin/idea.sh` directly, set
@@ -146,7 +177,7 @@ captures only the root window and every IDE window is a child.
 
 | path | purpose |
 |---|---|
-| `bin/idea` | launcher: Xvfb management, `IDEA_JDK` default, heap-friendly defaults |
+| `bin/idea` | launcher: display management (Xvnc/Xvfb), `IDEA_JDK` default, `--status`, `--stop` |
 | `scripts/install.sh` | download, SHA-256 verify, fail-closed extract |
 | `scripts/gtk-laf-check/` | minimal Swing reproducer + runner for the GTK defect |
 | `docs/gtk-laf-failure.md` | full investigation: commands, outputs, conclusions |
@@ -162,6 +193,11 @@ captures only the root window and every IDE window is a child.
 - The JBR failure is **not fixed**, only worked around: it still reproduces with the
   bundled runtime, and `bin/idea` simply never uses it. If a later JBR release works in
   your proot, set `IDEA_JDK=~/idea/jbr` and drop the workaround.
+- **Trade-off of the workaround:** JCEF (the embedded Chromium used for Markdown preview
+  and other web views) ships its natives with the bundled runtime, so it stays disabled
+  on a system JDK. The editor, builds, debugger and terminal are unaffected. If you need
+  the embedded browser more than the GTK look-and-feel, run on the bundled JBR — on a
+  setup where its GTK initialisation works.
 - No binaries are redistributed here. IntelliJ IDEA is JetBrains software under its own
   licence; the installer downloads it directly from JetBrains.
 

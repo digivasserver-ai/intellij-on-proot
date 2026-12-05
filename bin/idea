@@ -1,14 +1,29 @@
 #!/usr/bin/env bash
 # IntelliJ IDEA launcher for an aarch64 Linux proot (Termux) with no desktop.
 #
-#   IDEA_HOME      installation directory        (default: ~/idea)
-#   IDEA_DISPLAY   X display to use              (default: :99)
-#   IDEA_GEOMETRY  Xvfb screen geometry          (default: 1280x900x24)
-#   IDEA_JDK       JDK used to run the IDE       (default: first system JDK 21 found)
+#   bin/idea                 start the display if needed, then the IDE
+#   bin/idea --status        what is running
+#   bin/idea --stop          stop the IDE and the X server on our display
+#   bin/idea --help
+#
+# Environment:
+#   IDEA_HOME        installation directory      (default: ~/idea)
+#   IDEA_DISPLAY     X display to use            (default: :99)
+#   IDEA_GEOMETRY    screen geometry             (default: 1280x900x24)
+#   IDEA_JDK         JDK used to run the IDE     (default: first system JDK 21 found)
+#   IDEA_VNC_PASS    VNC password file           (default: ~/.secrets/idea-vnc.pass)
+#   IDEA_VNC_PORT    VNC port                    (default: 5900)
+#
+# Display: if TigerVNC's Xvnc is installed the display is served over VNC on
+# 127.0.0.1:$IDEA_VNC_PORT, because a headless Xvfb screen is something you cannot
+# look at. The proot shares the phone's loopback, so a VNC viewer *on the phone*
+# reaches it directly; from another machine use an SSH tunnel. Falls back to Xvfb
+# when Xvnc is absent.
 #
 # Why IDEA_JDK: the bundled JetBrains Runtime 21 fails to initialise the GTK
 # look-and-feel inside a proot ("Unable to load native GTK libraries"), while a
-# normal OpenJDK 21 works. See docs/gtk-laf-failure.md.
+# normal OpenJDK 21 works. The cost is JCEF (embedded browser / Markdown preview),
+# whose natives ship with the bundled runtime. See docs/gtk-laf-failure.md.
 #
 # `trap '' 36`: Termux's bionic raises SIGRTMIN+2 (BIONIC_SIGNAL_PROFILER) during
 # process exit; ignoring it keeps scripted runs from dying mid-teardown.
@@ -18,7 +33,13 @@ set -u
 IDEA_HOME="${IDEA_HOME:-$HOME/idea}"
 IDEA_DISPLAY="${IDEA_DISPLAY:-:99}"
 IDEA_GEOMETRY="${IDEA_GEOMETRY:-1280x900x24}"
+IDEA_VNC_PASS="${IDEA_VNC_PASS:-$HOME/.secrets/idea-vnc.pass}"
+IDEA_VNC_PORT="${IDEA_VNC_PORT:-5900}"
 XSOCK="/tmp/.X11-unix/X${IDEA_DISPLAY#:}"
+
+usage() {
+  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+}
 
 # Is the display actually answering?
 #
@@ -53,10 +74,126 @@ except OSError:
 PY
     return $?
   fi
-  # No probe available. Fall back to existence, but say so out loud.
   echo "idea: no display probe found (xdotool/xset/xdpyinfo/python3); assuming $d is live" >&2
   [ -S "$sock" ]
 }
+
+# A VNC password file, created on first use and printed once, so the display is
+# never served without auth.
+ensure_vnc_pass() {
+  [ -f "$IDEA_VNC_PASS" ] && return 0
+  mkdir -p "$(dirname "$IDEA_VNC_PASS")" 2>/dev/null
+  local pw
+  pw=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 8)
+  if command -v vncpasswd >/dev/null 2>&1; then
+    printf '%s\n' "$pw" | vncpasswd -f >"$IDEA_VNC_PASS" 2>/dev/null || return 1
+  elif command -v x11vnc >/dev/null 2>&1; then
+    x11vnc -storepasswd "$pw" "$IDEA_VNC_PASS" >/dev/null 2>&1 || return 1
+  else
+    return 1
+  fi
+  chmod 600 "$IDEA_VNC_PASS" 2>/dev/null
+  echo "idea: created VNC password file $IDEA_VNC_PASS"
+  echo "idea: VNC password: $pw"
+}
+
+start_display() {
+  local gw gd
+  case "$IDEA_GEOMETRY" in
+    *x*x*) gw="${IDEA_GEOMETRY%x*}"; gd="${IDEA_GEOMETRY##*x}" ;;
+    *x*)   gw="$IDEA_GEOMETRY"; gd=24 ;;
+    *)     gw="1280x900"; gd=24 ;;
+  esac
+  case "$gd" in ''|*[!0-9]*) gd=24 ;; esac
+
+  # A dead server can leave its socket behind; clear it so the address is free.
+  rm -f "$XSOCK"
+
+  if command -v Xvnc >/dev/null 2>&1; then
+    local log="${TMPDIR:-/tmp}/xvnc-idea-${IDEA_DISPLAY#:}.log"
+    if ensure_vnc_pass; then
+      nohup Xvnc "$IDEA_DISPLAY" -geometry "$gw" -depth "$gd" -localhost \
+        -SecurityTypes VncAuth -PasswordFile "$IDEA_VNC_PASS" -rfbport "$IDEA_VNC_PORT" \
+        >"$log" 2>&1 &
+    else
+      echo "idea: no vncpasswd/x11vnc to build a password file; serving VNC without auth" >&2
+      nohup Xvnc "$IDEA_DISPLAY" -geometry "$gw" -depth "$gd" -localhost \
+        -SecurityTypes None -rfbport "$IDEA_VNC_PORT" >"$log" 2>&1 &
+    fi
+    echo "idea: VNC on 127.0.0.1:$IDEA_VNC_PORT"
+    echo "idea: log $log"
+  else
+    local log="${TMPDIR:-/tmp}/xvfb-idea-${IDEA_DISPLAY#:}.log"
+    nohup Xvfb "$IDEA_DISPLAY" -screen 0 "${gw}x${gd}" -nolisten tcp >"$log" 2>&1 &
+    echo "idea: headless Xvfb on $IDEA_DISPLAY (install tigervnc for a VNC-served display)" >&2
+    echo "idea: log $log"
+  fi
+
+  local ok=0
+  for _ in $(seq 1 30); do
+    if display_alive "$IDEA_DISPLAY"; then ok=1; break; fi
+    sleep 0.5
+  done
+  if [ "$ok" -ne 1 ]; then
+    echo "idea: the X server did not come up on $IDEA_DISPLAY" >&2
+    return 1
+  fi
+}
+
+# PIDs of java processes running this installation on OUR display (never the
+# caller's own shell). The display is taken from the process environment, so
+# `--stop` on one display cannot kill an IDE serving another.
+ide_pids() {
+  local p d
+  for p in $(pgrep -f "platform-loader.jar" 2>/dev/null); do
+    [ "$p" = "$$" ] && continue
+    tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -qF "$IDEA_HOME" || continue
+    if [ -r "/proc/$p/environ" ]; then
+      d=$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | sed -n 's/^DISPLAY=//p' | head -1)
+      [ "${d:-}" = "$IDEA_DISPLAY" ] || continue
+    fi
+    echo "$p"
+  done
+}
+
+x_pids() {
+  local p
+  for p in $(pgrep -f "(Xvnc|Xvfb) $IDEA_DISPLAY( |$)" 2>/dev/null); do
+    [ "$p" = "$$" ] && continue
+    echo "$p"
+  done
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --status)
+    if display_alive "$IDEA_DISPLAY"; then
+      echo "display $IDEA_DISPLAY: answering"
+    else
+      echo "display $IDEA_DISPLAY: not answering"
+    fi
+    x_pids | while read -r p; do echo "X server: pid $p ($(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | cut -d' ' -f1))"; done
+    if [ -n "$(ide_pids)" ]; then
+      ide_pids | while read -r p; do
+        echo "IDE: pid $p, RSS $(( $(awk '/^VmRSS:/{print $2}' "/proc/$p/status" 2>/dev/null || echo 0) / 1024 )) MB"
+      done
+    else
+      echo "IDE: not running"
+    fi
+    if command -v Xvnc >/dev/null 2>&1; then
+      echo "VNC: 127.0.0.1:$IDEA_VNC_PORT (password file $IDEA_VNC_PASS)"
+    fi
+    exit 0
+    ;;
+  --stop)
+    rc=0
+    for p in $(ide_pids); do kill "$p" 2>/dev/null && echo "idea: stopped IDE pid $p" || rc=1; done
+    sleep 1
+    for p in $(x_pids); do kill "$p" 2>/dev/null && echo "idea: stopped X server pid $p" || rc=1; done
+    [ "$rc" -eq 0 ] || echo "idea: nothing to stop (or it refused to die)" >&2
+    exit "$rc"
+    ;;
+esac
 
 if [ ! -x "$IDEA_HOME/bin/idea.sh" ]; then
   echo "idea: $IDEA_HOME/bin/idea.sh not found or not executable" >&2
@@ -81,19 +218,7 @@ fi
 
 if [ -z "${DISPLAY:-}" ]; then
   if ! display_alive "$IDEA_DISPLAY"; then
-    log="${TMPDIR:-/tmp}/xvfb-idea.log"
-    # A dead server can leave its socket behind; clear it so the address is free.
-    rm -f "$XSOCK"
-    nohup Xvfb "$IDEA_DISPLAY" -screen 0 "$IDEA_GEOMETRY" -nolisten tcp >"$log" 2>&1 &
-    ok=0
-    for _ in $(seq 1 30); do
-      if display_alive "$IDEA_DISPLAY"; then ok=1; break; fi
-      sleep 0.5
-    done
-    if [ "$ok" -ne 1 ]; then
-      echo "idea: Xvfb did not come up on $IDEA_DISPLAY (see $log)" >&2
-      exit 1
-    fi
+    start_display || exit 1
   fi
   export DISPLAY="$IDEA_DISPLAY"
 fi

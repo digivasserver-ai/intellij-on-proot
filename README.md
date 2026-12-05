@@ -125,6 +125,23 @@ OpenJDK 17.0.21.1 reports `GTK_LAF_OK` on the same display as well.
 - No fatal errors in `idea.log`; two advisory banners remain (script launcher,
   non-bundled runtime) — both expected on this setup.
 
+## Troubleshooting
+
+**`ExceptionInInitializerError` at `sun.awt.X11.XToolkit.<clinit>`** — the display in
+`DISPLAY` is not answering. The common cause is a *stale socket*: when the X server dies
+(container restart, killed proot) `/tmp/.X11-unix/X99` is left behind, and a client that
+trusts the file fails deep inside the JVM. A socket file is not a server, exactly as a
+pidfile is not a process. `bin/idea` probes the display (`xdotool` → `xset` → `xdpyinfo`
+→ `python3` socket connect) and restarts Xvfb if it does not answer; if you exported
+`DISPLAY` yourself, unset it or start Xvfb manually.
+
+**`Unable to load native GTK libraries`** — you are on the bundled JBR. `bin/idea` avoids
+it by selecting a system OpenJDK 21; if you launch `bin/idea.sh` directly, set
+`IDEA_JDK=/usr/lib64/jvm/java-21-openjdk-21` first.
+
+**Black screenshot** — use `import -screen -window root`. Plain `import -window root`
+captures only the root window and every IDE window is a child.
+
 ## Files
 
 | path | purpose |

@@ -18,6 +18,45 @@ set -u
 IDEA_HOME="${IDEA_HOME:-$HOME/idea}"
 IDEA_DISPLAY="${IDEA_DISPLAY:-:99}"
 IDEA_GEOMETRY="${IDEA_GEOMETRY:-1280x900x24}"
+XSOCK="/tmp/.X11-unix/X${IDEA_DISPLAY#:}"
+
+# Is the display actually answering?
+#
+# A socket file in /tmp/.X11-unix is NOT proof of a live X server: when the server
+# dies (a container restart, a killed proot) the socket is left behind, and a client
+# that trusts it fails deep inside the JVM with
+#   ExceptionInInitializerError at sun.awt.X11.XToolkit.<clinit>
+# Same class of error as treating a pidfile as a process. So probe the server.
+display_alive() {
+  local d="$1" sock="/tmp/.X11-unix/X${1#:}"
+  if command -v xdotool >/dev/null 2>&1; then
+    DISPLAY="$d" timeout 5 xdotool getdisplaygeometry >/dev/null 2>&1
+    return $?
+  fi
+  if command -v xset >/dev/null 2>&1; then
+    DISPLAY="$d" timeout 5 xset q >/dev/null 2>&1
+    return $?
+  fi
+  if command -v xdpyinfo >/dev/null 2>&1; then
+    timeout 5 xdpyinfo -display "$d" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$sock" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+try:
+    s.connect(sys.argv[1])
+except OSError:
+    sys.exit(1)
+PY
+    return $?
+  fi
+  # No probe available. Fall back to existence, but say so out loud.
+  echo "idea: no display probe found (xdotool/xset/xdpyinfo/python3); assuming $d is live" >&2
+  [ -S "$sock" ]
+}
 
 if [ ! -x "$IDEA_HOME/bin/idea.sh" ]; then
   echo "idea: $IDEA_HOME/bin/idea.sh not found or not executable" >&2
@@ -41,15 +80,17 @@ if [ -z "${IDEA_JDK:-}" ]; then
 fi
 
 if [ -z "${DISPLAY:-}" ]; then
-  sock="/tmp/.X11-unix/X${IDEA_DISPLAY#:}"
-  if [ ! -S "$sock" ]; then
+  if ! display_alive "$IDEA_DISPLAY"; then
     log="${TMPDIR:-/tmp}/xvfb-idea.log"
+    # A dead server can leave its socket behind; clear it so the address is free.
+    rm -f "$XSOCK"
     nohup Xvfb "$IDEA_DISPLAY" -screen 0 "$IDEA_GEOMETRY" -nolisten tcp >"$log" 2>&1 &
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      [ -S "$sock" ] && break
+    ok=0
+    for _ in $(seq 1 30); do
+      if display_alive "$IDEA_DISPLAY"; then ok=1; break; fi
       sleep 0.5
     done
-    if [ ! -S "$sock" ]; then
+    if [ "$ok" -ne 1 ]; then
       echo "idea: Xvfb did not come up on $IDEA_DISPLAY (see $log)" >&2
       exit 1
     fi

@@ -57,6 +57,27 @@ Point any VNC viewer at `127.0.0.1:5900` with that password:
   ssh -N -L 5900:127.0.0.1:5900 -p 2222 root@<phone>
   ```
 
+### No viewer app? Use the browser
+
+```bash
+./bin/idea-web        # starts the IDE if needed, plus a noVNC proxy, prints a URL
+```
+
+It serves the display as a web page on `127.0.0.1:6080` and prints a link that connects
+in one tap:
+
+```
+http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=scale&password=…
+```
+
+Open that in the phone's browser — the proot shares the phone's loopback, so nothing
+needs installing. From a computer, forward port 6080 over SSH as above and open
+`http://localhost:6080/vnc.html`. `bin/idea-web --stop` stops only the proxy; the IDE
+keeps running.
+
+This route needs [noVNC](https://github.com/novnc/noVNC) (static files) and
+[websockify](https://github.com/novnc/websockify); the plain VNC route needs neither.
+
 `bin/idea --status` shows what is running. `bin/idea --stop` stops the IDE and the
 display.
 
@@ -89,6 +110,19 @@ apt install openjdk-21-jre-headless tigervnc-standalone-server xdotool imagemagi
 
 `tigervnc` provides `Xvnc` (display + VNC in one process) and `vncpasswd`. Without it,
 `bin/idea` falls back to a headless `Xvfb` screen you can only capture, not watch.
+
+The browser route additionally needs [noVNC](https://github.com/novnc/noVNC) (static
+files) and [websockify](https://github.com/novnc/websockify) (a WebSocket↔TCP proxy):
+
+```bash
+gh api repos/novnc/noVNC/releases/latest --jq .tag_name     # e.g. v1.7.0
+curl -fsSL -o novnc.tar.gz "https://github.com/novnc/noVNC/archive/refs/tags/v1.7.0.tar.gz"
+mkdir -p ~/novnc && tar -xzf novnc.tar.gz -C ~/novnc --strip-components=1
+uv venv ~/venvs/novnc && uv pip install --python ~/venvs/novnc/bin/python websockify
+```
+
+`bin/idea-web` looks for them at `/root/novnc` and `/root/venvs/novnc/bin/websockify`;
+override with `NOVNC_DIR` and `WS_BIN`.
 
 A JDK is only needed to compile the GTK probe (`java-21-openjdk-devel` on openSUSE);
 `scripts/gtk-laf-check/run.sh` picks up any `javac` it can find and runs the probe on
@@ -151,6 +185,10 @@ OpenJDK 17.0.21.1 reports `GTK_LAF_OK` on the same display as well.
   started, JDK 21 selected, Welcome window at 27–33 s.
 - VNC: `RFB 003.008` from a loopback client and from the Android shell
   (`adb shell nc 127.0.0.1 5900`), so a viewer on the phone reaches it directly.
+- Browser route: `bin/idea-web` serves noVNC over websockify — `HTTP/1.1 101 Switching
+  Protocols` on the WebSocket, and the first frame carries `RFB 003.008`. The phone's
+  own loopback loads the page (`HTTP/1.1 200 OK` from `adb shell nc 127.0.0.1 6080`),
+  so it works with no app installed and nothing forwarded.
 - RSS: 65 MB at first paint, ~830 MB once the welcome screen is fully loaded
   (heap capped at 1 GB).
 - No fatal errors in `idea.log`; two advisory banners remain (script launcher,
@@ -178,6 +216,7 @@ captures only the root window and every IDE window is a child.
 | path | purpose |
 |---|---|
 | `bin/idea` | launcher: display management (Xvnc/Xvfb), `IDEA_JDK` default, `--status`, `--stop` |
+| `bin/idea-web` | browser route: starts the IDE, serves noVNC via websockify on `127.0.0.1:6080` |
 | `scripts/install.sh` | download, SHA-256 verify, fail-closed extract |
 | `scripts/gtk-laf-check/` | minimal Swing reproducer + runner for the GTK defect |
 | `docs/gtk-laf-failure.md` | full investigation: commands, outputs, conclusions |
@@ -200,6 +239,13 @@ captures only the root window and every IDE window is a child.
   setup where its GTK initialisation works.
 - No binaries are redistributed here. IntelliJ IDEA is JetBrains software under its own
   licence; the installer downloads it directly from JetBrains.
+- **`bin/idea-web --stop` never uses `pgrep -f`.** A pattern like `websockify .*:6080`
+  also matches the shell whose command line contains that text, so the first version
+  killed its own caller. It uses a pidfile plus a `/proc/<pid>/cmdline` check instead,
+  which cannot self-match. The same trap applies to any "is it running?" check.
+- The VNC password is generated once into `~/.secrets/idea-vnc.pass` (mode 600) and the
+  browser link embeds it for one-tap connect. On a shared machine, remove `&password=…`
+  from the URL and type it instead.
 
 ## Licence
 

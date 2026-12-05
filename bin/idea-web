@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Serve the IDE's VNC display to a browser, on loopback only.
+#
+#   idea-web          ensure the IDE + proxy are up, print the URL
+#   idea-web --stop   stop the web proxy (the IDE and display keep running)
+#
+# noVNC (static client) is served by websockify, which proxies WebSocket to the
+# VNC port. The proot shares the phone's loopback, so a browser *on the phone*
+# can open http://127.0.0.1:6080/vnc.html directly; from another machine,
+# forward the port over SSH first.
+#
+# Environment: IDEA_WEB_PORT (6080), IDEA_VNC_PORT (5900), NOVNC_DIR, WS_BIN.
+#
+# `trap '' 36`: Termux's bionic raises SIGRTMIN+2 during process exit.
+trap '' 36
+set -u
+
+IDEA_VNC_PORT="${IDEA_VNC_PORT:-5900}"
+IDEA_WEB_PORT="${IDEA_WEB_PORT:-6080}"
+NOVNC_DIR="${NOVNC_DIR:-/root/novnc}"
+WS_BIN="${WS_BIN:-/root/venvs/novnc/bin/websockify}"
+PASS_FILE="${IDEA_VNC_PASS:-$HOME/.secrets/idea-vnc.pass}"
+LOG="${TMPDIR:-/tmp}/websockify-idea.log"
+PIDFILE="${TMPDIR:-/tmp}/websockify-idea-$IDEA_WEB_PORT.pid"
+# the launcher lives beside this script
+IDEA_BIN="${IDEA_BIN:-$(cd "$(dirname "$0")" && pwd)/idea}"
+
+port_open() {
+  python3 - "$1" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket()
+s.settimeout(1)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+# The proxy pid comes from a pidfile and is verified against /proc, never from a
+# `pgrep -f` pattern: a pattern like "websockify .*:6080" also matches the shell
+# that happens to have that text on its command line, and `--stop` would then kill
+# the caller. A pidfile plus a cmdline check cannot self-match.
+proxy_pid() {
+  local p
+  [ -f "$PIDFILE" ] || return 0
+  p=$(cat "$PIDFILE" 2>/dev/null) || return 0
+  [ -n "$p" ] || return 0
+  kill -0 "$p" 2>/dev/null || return 0
+  tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q "websockify" || return 0
+  echo "$p"
+}
+
+case "${1:-}" in
+  --stop)
+    p=$(proxy_pid)
+    if [ -n "$p" ]; then
+      kill "$p" 2>/dev/null && echo "idea-web: stopped proxy pid $p"
+    else
+      echo "idea-web: no proxy recorded for port $IDEA_WEB_PORT"
+    fi
+    rm -f "$PIDFILE"
+    exit 0
+    ;;
+esac
+
+# 1. the IDE and its display
+if ! "$IDEA_BIN" --status 2>/dev/null | grep -q '^IDE: pid'; then
+  echo "idea-web: starting the IDE"
+  nohup "$IDEA_BIN" >"${TMPDIR:-/tmp}/idea-web-launch.log" 2>&1 &
+fi
+
+# 2. the web proxy
+if ! port_open "$IDEA_WEB_PORT"; then
+  [ -x "$WS_BIN" ] || { echo "idea-web: $WS_BIN missing (websockify not installed)" >&2; exit 1; }
+  [ -f "$NOVNC_DIR/vnc.html" ] || { echo "idea-web: $NOVNC_DIR/vnc.html missing (noVNC not installed)" >&2; exit 1; }
+  echo "idea-web: starting noVNC proxy on 127.0.0.1:$IDEA_WEB_PORT"
+  nohup "$WS_BIN" --web "$NOVNC_DIR" "127.0.0.1:$IDEA_WEB_PORT" "127.0.0.1:$IDEA_VNC_PORT" >"$LOG" 2>&1 &
+  echo $! >"$PIDFILE"
+  ok=0
+  for _ in $(seq 1 20); do
+    if port_open "$IDEA_WEB_PORT"; then ok=1; break; fi
+    sleep 0.5
+  done
+  [ "$ok" -eq 1 ] || { echo "idea-web: proxy did not come up (see $LOG)" >&2; exit 1; }
+fi
+
+# 3. the URL. The VNC password is decoded from its file so the link opens in one tap.
+PW=""
+if [ -f "$PASS_FILE" ] && command -v x11vnc >/dev/null 2>&1; then
+  PW=$(x11vnc -showrfbauth "$PASS_FILE" 2>/dev/null | sed -n 's/.*pass: //p' | head -1)
+fi
+
+echo "on this phone, open:"
+echo "  http://127.0.0.1:$IDEA_WEB_PORT/vnc.html?autoconnect=1&resize=scale${PW:+&password=$PW}"
+echo "from a computer:"
+echo "  ssh -N -L $IDEA_WEB_PORT:127.0.0.1:$IDEA_WEB_PORT -p 2222 root@<phone>"
+echo "  then http://localhost:$IDEA_WEB_PORT/vnc.html"

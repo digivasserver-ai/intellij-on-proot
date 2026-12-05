@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# IntelliJ IDEA launcher for an aarch64 Linux proot (Termux) with no desktop.
+#
+#   IDEA_HOME      installation directory        (default: ~/idea)
+#   IDEA_DISPLAY   X display to use              (default: :99)
+#   IDEA_GEOMETRY  Xvfb screen geometry          (default: 1280x900x24)
+#   IDEA_JDK       JDK used to run the IDE       (default: first system JDK 21 found)
+#
+# Why IDEA_JDK: the bundled JetBrains Runtime 21 fails to initialise the GTK
+# look-and-feel inside a proot ("Unable to load native GTK libraries"), while a
+# normal OpenJDK 21 works. See docs/gtk-laf-failure.md.
+#
+# `trap '' 36`: Termux's bionic raises SIGRTMIN+2 (BIONIC_SIGNAL_PROFILER) during
+# process exit; ignoring it keeps scripted runs from dying mid-teardown.
+trap '' 36
+set -u
+
+IDEA_HOME="${IDEA_HOME:-$HOME/idea}"
+IDEA_DISPLAY="${IDEA_DISPLAY:-:99}"
+IDEA_GEOMETRY="${IDEA_GEOMETRY:-1280x900x24}"
+
+if [ ! -x "$IDEA_HOME/bin/idea.sh" ]; then
+  echo "idea: $IDEA_HOME/bin/idea.sh not found or not executable" >&2
+  exit 1
+fi
+
+# Prefer a system JDK 21 over the bundled runtime (see the note above).
+if [ -z "${IDEA_JDK:-}" ]; then
+  for jdk in \
+    /usr/lib64/jvm/java-21-openjdk-21 \
+    /usr/lib64/jvm/java-21-openjdk \
+    /usr/lib/jvm/java-21-openjdk-arm64 \
+    /usr/lib/jvm/java-21-openjdk \
+    /usr/lib/jvm/java-21-openjdk-aarch64
+  do
+    if [ -x "$jdk/bin/java" ]; then
+      export IDEA_JDK="$jdk"
+      break
+    fi
+  done
+fi
+
+if [ -z "${DISPLAY:-}" ]; then
+  sock="/tmp/.X11-unix/X${IDEA_DISPLAY#:}"
+  if [ ! -S "$sock" ]; then
+    log="${TMPDIR:-/tmp}/xvfb-idea.log"
+    nohup Xvfb "$IDEA_DISPLAY" -screen 0 "$IDEA_GEOMETRY" -nolisten tcp >"$log" 2>&1 &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      [ -S "$sock" ] && break
+      sleep 0.5
+    done
+    if [ ! -S "$sock" ]; then
+      echo "idea: Xvfb did not come up on $IDEA_DISPLAY (see $log)" >&2
+      exit 1
+    fi
+  fi
+  export DISPLAY="$IDEA_DISPLAY"
+fi
+
+exec "$IDEA_HOME/bin/idea.sh" "$@"

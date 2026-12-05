@@ -1,0 +1,10 @@
+# downloads and build output
+*.tar.gz
+*.tar.gz.part
+*.png
+*.jpg
+
+# IDE state
+.idea/
+*.iml
+out/

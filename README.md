@@ -1,0 +1,154 @@
+# IntelliJ IDEA on an Android phone (Termux proot, aarch64, no root)
+
+Run **IntelliJ IDEA** on an aarch64 Android phone inside a
+[proot-distro](https://github.com/termux/proot-distro) Linux container — no root,
+no desktop environment, no VNC server.
+
+**Verified 2026-12-05** on:
+
+| | |
+|---|---|
+| Device | Samsung SM-S721B (Exynos 2400), Android 17 / SDK 37, 7.2 GB RAM |
+| Container | Termux + `proot-distro` openSUSE Tumbleweed aarch64, glibc 2.44 |
+| IDE | IntelliJ IDEA 2025.3 `IU-253.28294.334` (free tier), `linuxARM64` build |
+| Display | `Xvfb :99 -screen 0 1280x900x24` |
+
+## The short version
+
+JetBrains ships a native `linuxARM64` build, so the IDE installs and runs. The one real
+trap: **the bundled JetBrains Runtime (JBR 21) cannot initialise the GTK look-and-feel
+inside this proot** and dies at startup with:
+
+```
+**Start Failed**
+Internal error
+java.lang.InternalError: Unable to load native GTK libraries
+    at java.desktop/com.sun.java.swing.plaf.gtk.GTKLookAndFeel.initialize(GTKLookAndFeel.java:1434)
+```
+
+Run the IDE on a normal **OpenJDK 21** instead and it works. `bin/idea` picks one up
+automatically.
+
+## Quick start
+
+```bash
+./scripts/install.sh     # download + SHA-256 verify + extract to ~/idea
+./bin/idea               # start Xvfb :99 if needed, then launch the IDE
+```
+
+Screenshot the display with:
+
+```bash
+DISPLAY=:99 import -screen -window root /tmp/idea.png
+```
+
+`-screen` matters: plain `import -window root` captures only the root window, and every
+IDE window is a child, so the result is a black image.
+
+## Requirements
+
+| | |
+|---|---|
+| CPU | aarch64 / arm64 |
+| OS | any glibc Linux inside a Termux proot (tested: openSUSE Tumbleweed) |
+| RAM | ~1.5 GB free for the welcome screen; more for real projects |
+| Disk | 4.1 GB installed + 1.4 GB for the tarball |
+| Packages | a Java 21 **runtime**, `Xvfb`; `xdotool` / `imagemagick` optional (UI scripting) |
+
+```bash
+# openSUSE Tumbleweed — java-21-openjdk is JRE-only, which is all the IDE needs
+zypper install java-21-openjdk Xvfb xdotool ImageMagick
+
+# Debian / Ubuntu proots
+apt install openjdk-21-jre-headless xvfb xdotool imagemagick
+```
+
+A JDK is only needed to compile the GTK probe (`java-21-openjdk-devel` on openSUSE);
+`scripts/gtk-laf-check/run.sh` picks up any `javac` it can find and runs the probe on
+each JVM separately.
+
+## Why the bundled runtime fails
+
+`GTKEngine.loadGTK()` returns false even though GTK is installed, `dlopen`s cleanly and
+initialises. It is JBR-specific: the same GTK and the same display work with OpenJDK 17
+and 21. Full evidence trail in [docs/gtk-laf-failure.md](docs/gtk-laf-failure.md); the
+reproducer is in [`scripts/gtk-laf-check/`](scripts/gtk-laf-check).
+
+What was ruled out:
+
+| hypothesis | result |
+|---|---|
+| GTK missing or broken | refuted — C probe `dlopen`s `libgtk-3.so.0`, `gtk_init_check()` → 1 |
+| missing GTK2 | irrelevant — `-Djdk.gtk.version=2` fails identically |
+| bad X display | refuted — system JDK 17 and 21 load GTK on the same `:99` |
+| JNI symbols absent | refuted — `libawt_xawt.so` exports the 20 `GTKEngine` entry points |
+| `dlopen` never reaches GTK | refuted — `LD_DEBUG=files` shows the link map and ELF init |
+| fixable by preloading GTK | refuted — `LD_PRELOAD=/lib64/libgtk-3.so.0` changes nothing |
+
+The cheapest diagnostic is `-Djdk.gtk.verbose=true`. Measured on this setup with the
+script in this repo (`scripts/gtk-laf-check/run.sh`, output verbatim):
+
+```
+compiled with /root/idea/jbr/bin/javac
+
+=== /root/idea/jbr ===
+  java.version=21.0.8
+  java.vm.vendor=JetBrains s.r.o.
+  jdk.gtk.version=3
+  Looking for GTK3 library...
+  Failed to load GTK library.
+  RESULT: GTK_LAF_FAIL
+    java.lang.InternalError: Unable to load native GTK libraries
+
+=== /usr/lib64/jvm/java-21-openjdk-21 ===
+  java.version=21.0.13.1
+  java.vm.vendor=Oracle Corporation
+  jdk.gtk.version=3
+  Looking for GTK3 library...
+  GTK3 library loaded.
+  RESULT: GTK_LAF_OK
+```
+
+OpenJDK 17.0.21.1 reports `GTK_LAF_OK` on the same display as well.
+
+## What was verified
+
+- `scripts/install.sh` run end-to-end on the device: SHA-256 `OK`, top-level directory
+  guard passed, 4.1 GB extracted, heap capped, `rc=0`.
+- `scripts/gtk-laf-check/run.sh` run against three JVMs on one display:
+  JBR 21.0.8 → `GTK_LAF_FAIL`; OpenJDK 21.0.13.1 → `GTK_LAF_OK`;
+  OpenJDK 17.0.21.1 → `GTK_LAF_OK`.
+- IDE launched via `bin/idea` and its Welcome window rendered; screenshot OCR reads
+  `Welcome to IntelliJ IDEA` / `Create a new project to start from scratch.`
+- First window: ~12 s after launch with Xvfb already running.
+- RSS: 65–475 MB depending on startup phase (heap capped at 1 GB).
+- No fatal errors in `idea.log`; two advisory banners remain (script launcher,
+  non-bundled runtime) — both expected on this setup.
+
+## Files
+
+| path | purpose |
+|---|---|
+| `bin/idea` | launcher: Xvfb management, `IDEA_JDK` default, heap-friendly defaults |
+| `scripts/install.sh` | download, SHA-256 verify, fail-closed extract |
+| `scripts/gtk-laf-check/` | minimal Swing reproducer + runner for the GTK defect |
+| `docs/gtk-laf-failure.md` | full investigation: commands, outputs, conclusions |
+
+## Notes
+
+- If `scripts/install.sh` reports a SHA-256 mismatch, JetBrains replaced the artifact
+  upstream. Verify the new build before updating `SHA256` in the script.
+- Heap is capped at `-Xmx1024m` in `~/idea/bin/idea64.vmoptions` by `install.sh`
+  (idempotent, keeps a `*.bak-YYYYMMDD` copy). The shipped default is 2048 MB, too much
+  for a phone that shares RAM with everything else. Raise it if you have headroom:
+  `-Xmx1536m` is a reasonable next step on a 8 GB device.
+- The JBR failure is **not fixed**, only worked around: it still reproduces with the
+  bundled runtime, and `bin/idea` simply never uses it. If a later JBR release works in
+  your proot, set `IDEA_JDK=~/idea/jbr` and drop the workaround.
+- No binaries are redistributed here. IntelliJ IDEA is JetBrains software under its own
+  licence; the installer downloads it directly from JetBrains.
+
+## Licence
+
+MIT — see [LICENSE](LICENSE). Applies to the scripts and documentation in this
+repository only.

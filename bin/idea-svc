@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Watchdog shim for IntelliJ IDEA.
+#
+# Why this exists: an IDE started from an agent shell is a child of that
+# session's proot, so every OpenCode server restart killed it (observed twice on
+# 2026-12-05). The watchdog is not: it is started by the Termux-side keeper and
+# runs detached (ppid 1) inside the KEEPER's proot, not the session's. Anything
+# launched from here inherits that lineage and outlives a session restart.
+#
+# Do not overstate this: supervision buys automatic RECOVERY, and in practice
+# continuous survival, but only while the keeper is alive. If the Termux app is
+# killed, nothing restarts the watchdog until the next boot or a manual start.
+# Measured 2026-12-05 with boot-relative starttime ticks, not /proc mtimes
+# (proot fakes those): the IDE's starttime predated the session proot by ~65k
+# ticks and it survived four server restarts.
+#
+#   idea-svc            bring up the display, the IDE and the browser proxy,
+#                       then stay in the foreground tracking them
+#   idea --stop         sets $IDEA_PAUSE, which this shim honours, so an
+#                       explicit stop is not fought by supervision
+#
+# It stays in the FOREGROUND and its own argv is the service pattern, so the
+# watchdog's pgrep match sees this process, not the java one (whose argv starts
+# with the JDK path and is not a stable pattern).
+#
+# `trap '' 36`: Termux's bionic raises SIGRTMIN+2 during process exit.
+trap '' 36
+set -u
+
+PAUSE="${IDEA_PAUSE:-/tmp/idea_pause}"
+LAUNCHER="${IDEA_BIN:-/root/bin/idea}"
+WEB="${IDEA_WEB_BIN:-/root/bin/idea-web}"
+
+# An explicit `idea --stop` wins over supervision.
+[ -f "$PAUSE" ] && exit 0
+
+# `idea-web` is idempotent: it starts the IDE only if it is missing, starts the
+# proxy only if its port is closed, and exits. Suppress the URL banner here —
+# the service log does not need it on every restart.
+if [ -x "$WEB" ]; then
+  "$WEB" >/dev/null 2>&1
+else
+  "$LAUNCHER" &
+fi
+
+# Stay alive while the IDE lives, so the watchdog's pattern check sees this
+# process as the service rather than the JVM.
+while [ ! -f "$PAUSE" ]; do
+  "$LAUNCHER" --status 2>/dev/null | grep -q '^IDE: pid' || break
+  sleep 30
+done
+
+exit 0

@@ -35,6 +35,9 @@ IDEA_DISPLAY="${IDEA_DISPLAY:-:99}"
 IDEA_GEOMETRY="${IDEA_GEOMETRY:-1280x900x24}"
 IDEA_VNC_PASS="${IDEA_VNC_PASS:-$HOME/.secrets/idea-vnc.pass}"
 IDEA_VNC_PORT="${IDEA_VNC_PORT:-5900}"
+# A stop is meant to stay stopped: the watchdog shim (`idea-svc`) honours this
+# file, so supervision does not restart what you deliberately shut down.
+IDEA_PAUSE="${IDEA_PAUSE:-/tmp/idea_pause}"
 XSOCK="/tmp/.X11-unix/X${IDEA_DISPLAY#:}"
 
 usage() {
@@ -187,6 +190,9 @@ case "${1:-}" in
     ;;
   --stop)
     rc=0
+    # set first, so a supervisor cannot win the race and restart it
+    mkdir -p "$(dirname "$IDEA_PAUSE")" 2>/dev/null
+    : >"$IDEA_PAUSE" 2>/dev/null && echo "idea: stop is sticky ($IDEA_PAUSE); plain \`idea\` clears it"
     for p in $(ide_pids); do kill "$p" 2>/dev/null && echo "idea: stopped IDE pid $p" || rc=1; done
     sleep 1
     for p in $(x_pids); do kill "$p" 2>/dev/null && echo "idea: stopped X server pid $p" || rc=1; done
@@ -222,5 +228,8 @@ if [ -z "${DISPLAY:-}" ]; then
   fi
   export DISPLAY="$IDEA_DISPLAY"
 fi
+
+# An explicit start clears a previous stop, so supervision resumes.
+rm -f "$IDEA_PAUSE" 2>/dev/null
 
 exec "$IDEA_HOME/bin/idea.sh" "$@"
